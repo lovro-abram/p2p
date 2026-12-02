@@ -37,7 +37,7 @@
 <script>
 'use strict';
 const CHUNK = 12000;
-const BUFFER_THRESHOLD = 1024 * 1024; // 1 MB
+const BUFFER_THRESHOLD = 1024 * 1024;
 
 const hostEl = document.getElementById('host');
 const clientEl = document.getElementById('client');
@@ -160,7 +160,6 @@ async function sendPayload(conn) {
         conn.send({ type: 'chunk', i, j, data: b.slice(j * CHUNK, (j + 1) * CHUNK) });
         n++;
 
-        // backpressure: če je buffer poln, počakaj, da se sprazni
         if (dc && dc.bufferedAmount > BUFFER_THRESHOLD) {
           hostStatusEl.textContent = 'pošiljam ... ' + n + '/' + totalChunks +
             ' paketov (buffer ' + Math.round(dc.bufferedAmount / 1024) + ' KB)';
@@ -174,7 +173,6 @@ async function sendPayload(conn) {
       }
     }
 
-    // počakaj, da se zadnji podatki res predajo omrežju
     if (dc) {
       hostStatusEl.textContent = 'pošiljam ... ' + n + '/' + totalChunks + ' paketov (praznim buffer)';
       while (dc.bufferedAmount > 0) {
@@ -291,6 +289,11 @@ function startClient(roomId) {
     shareBtn.textContent = 'Deli';
     shareBtn.onclick = () => shareAll(files, caption);
     resultEl.appendChild(shareBtn);
+
+    const dlBtn = document.createElement('button');
+    dlBtn.textContent = 'Prenesi slike in kopiraj besedilo';
+    dlBtn.onclick = () => downloadAndCopy(files, caption, dlBtn);
+    resultEl.appendChild(dlBtn);
   }
 
   async function shareAll(files, caption) {
@@ -312,6 +315,43 @@ function startClient(roomId) {
     try { await navigator.share(data); }
     catch (e) { if (e.name !== 'AbortError') alert('Napaka: ' + e.message); }
     if (copyPromise) { try { await copyPromise; } catch (e) {} }
+  }
+
+  async function downloadAndCopy(files, caption, btn) {
+    btn.disabled = true;
+    const original = btn.textContent;
+
+    // 1. kopiraj besedilo sinhrono, dokler imamo user gesture
+    let copyPromise = null;
+    if (caption && navigator.clipboard && navigator.clipboard.writeText) {
+      try { copyPromise = navigator.clipboard.writeText(caption); } catch (e) { copyPromise = null; }
+    }
+
+    // 2. prenesi vsako sliko posebej
+    let downloaded = 0;
+    for (const file of files) {
+      try {
+        const url = URL.createObjectURL(file);
+        const a = document.createElement('a');
+        a.href = url;
+        a.download = file.name || ('slika-' + (++downloaded) + '.jpg');
+        document.body.appendChild(a);
+        a.click();
+        document.body.removeChild(a);
+        setTimeout(() => URL.revokeObjectURL(url), 30000);
+        downloaded++;
+        // majhen premor, da brskalnik (predvsem iOS) dovoli več zaporednih prenosov
+        await new Promise(r => setTimeout(r, 300));
+      } catch (e) {
+        console.error('prenos ni uspel:', e);
+      }
+    }
+
+    if (copyPromise) { try { await copyPromise; } catch (e) {} }
+
+    btn.textContent = 'Preneseno ' + downloaded + '/' + files.length +
+      (caption ? ', besedilo kopirano' : '');
+    setTimeout(() => { btn.textContent = original; btn.disabled = false; }, 2500);
   }
 }
 </script>
