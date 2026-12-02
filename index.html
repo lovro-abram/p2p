@@ -37,6 +37,7 @@
 <script>
 'use strict';
 const CHUNK = 12000;
+const BUFFER_THRESHOLD = 1024 * 1024; // 1 MB
 
 const hostEl = document.getElementById('host');
 const clientEl = document.getElementById('client');
@@ -112,10 +113,14 @@ async function onSend() {
         hostStatusEl.textContent = 'telefon povezan, čakam na zahtevo ...';
       });
       conn.on('data', msg => {
-        if (msg && msg.type === 'request') sendPayload(conn);
+        if (!msg || typeof msg !== 'object') return;
+        if (msg.type === 'request') sendPayload(conn);
+        else if (msg.type === 'ack') {
+          hostStatusEl.textContent = 'telefon potrdil prejem (' + (msg.files ?? '?') + ' slik).';
+        }
       });
       conn.on('close', () => {
-        hostStatusEl.textContent = 'telefon odklopljen. Ponovno skeniraj QR (vsebina se bo poslala znova).';
+        hostStatusEl.textContent = 'telefon odklopljen. Ponovno skeniraj QR.';
       });
       conn.on('error', e => { hostStatusEl.textContent = 'napaka: ' + e; });
     });
@@ -141,21 +146,44 @@ function drawQR(url) {
 
 async function sendPayload(conn) {
   if (!hostPayload) return;
+  const dc = conn.dataChannel;
   try {
-    conn.send({ type: 'start', caption: hostPayload.caption, files: hostPayload.metas });
+    let totalChunks = 0;
+    for (const b of hostPayload.b64s) totalChunks += Math.ceil(b.length / CHUNK);
+
+    conn.send({ type: 'start', caption: hostPayload.caption, files: hostPayload.metas, totalChunks });
+
     let n = 0;
     for (let i = 0; i < hostPayload.b64s.length; i++) {
       const b = hostPayload.b64s[i];
       for (let j = 0; j * CHUNK < b.length; j++) {
         conn.send({ type: 'chunk', i, j, data: b.slice(j * CHUNK, (j + 1) * CHUNK) });
-        if (++n % 30 === 0) {
-          hostStatusEl.textContent = 'pošiljam ... ' + n + ' paketov';
+        n++;
+
+        // backpressure: če je buffer poln, počakaj, da se sprazni
+        if (dc && dc.bufferedAmount > BUFFER_THRESHOLD) {
+          hostStatusEl.textContent = 'pošiljam ... ' + n + '/' + totalChunks +
+            ' paketov (buffer ' + Math.round(dc.bufferedAmount / 1024) + ' KB)';
+          while (dc.bufferedAmount > BUFFER_THRESHOLD) {
+            await new Promise(r => setTimeout(r, 20));
+          }
+        } else if (n % 30 === 0) {
+          hostStatusEl.textContent = 'pošiljam ... ' + n + '/' + totalChunks + ' paketov';
           await new Promise(r => setTimeout(r, 0));
         }
       }
     }
+
+    // počakaj, da se zadnji podatki res predajo omrežju
+    if (dc) {
+      hostStatusEl.textContent = 'pošiljam ... ' + n + '/' + totalChunks + ' paketov (praznim buffer)';
+      while (dc.bufferedAmount > 0) {
+        await new Promise(r => setTimeout(r, 30));
+      }
+    }
+
     conn.send({ type: 'done' });
-    hostStatusEl.textContent = 'poslano (' + n + ' paketov). Telefon ima vsebino.';
+    hostStatusEl.textContent = 'poslano (' + n + ' paketov). Čakam na potrditev telefona ...';
   } catch (e) {
     hostStatusEl.textContent = 'napaka pri pošiljanju: ' + e.message;
   }
@@ -171,6 +199,9 @@ function startClient(roomId) {
   let conn = null;
   let incoming = null;
   let receivedFiles = [];
+  let totalChunks = 0;
+  let receivedChunks = 0;
+  let lastPct = -1;
 
   peer.on('open', () => {
     conn = peer.connect(roomId, { reliable: true });
@@ -190,10 +221,23 @@ function startClient(roomId) {
     if (!msg || typeof msg !== 'object') return;
     if (msg.type === 'start') {
       incoming = { caption: msg.caption || '', metas: msg.files || [], chunks: [] };
-      clientStatusEl.textContent = 'prejemam ...';
+      totalChunks = msg.totalChunks || 0;
+      receivedChunks = 0;
+      lastPct = -1;
+      clientStatusEl.textContent = totalChunks
+        ? 'prejemam ... 0/' + totalChunks + ' (0%)'
+        : 'prejemam ...';
     } else if (msg.type === 'chunk' && incoming) {
       if (!incoming.chunks[msg.i]) incoming.chunks[msg.i] = [];
       incoming.chunks[msg.i][msg.j] = msg.data;
+      receivedChunks++;
+      if (totalChunks) {
+        const pct = Math.round(receivedChunks / totalChunks * 100);
+        if (pct !== lastPct || receivedChunks === totalChunks) {
+          lastPct = pct;
+          clientStatusEl.textContent = 'prejemam ... ' + receivedChunks + '/' + totalChunks + ' (' + pct + '%)';
+        }
+      }
     } else if (msg.type === 'done' && incoming) {
       finish();
     }
@@ -214,6 +258,7 @@ function startClient(roomId) {
       );
       clientStatusEl.textContent = 'prejeto: ' + receivedFiles.length + ' slik.';
       render(incoming.caption, receivedFiles);
+      if (conn && conn.open) conn.send({ type: 'ack', files: receivedFiles.length });
     } catch (e) {
       clientStatusEl.textContent = 'napaka: ' + e.message;
     } finally {
@@ -253,18 +298,20 @@ function startClient(roomId) {
       alert('Ta brskalnik ne podpira Web Share API.');
       return;
     }
+    let copyPromise = null;
+    if (caption && navigator.clipboard && navigator.clipboard.writeText) {
+      try { copyPromise = navigator.clipboard.writeText(caption); } catch (e) { copyPromise = null; }
+    }
     const data = { files };
     if (caption) data.text = caption;
-
     if (navigator.canShare && !navigator.canShare(data)) {
-      alert('Brskalnik ne more deliti slik in besedila skupaj.');
+      alert('Brskalnik ne more deliti teh datotek.');
+      if (copyPromise) { try { await copyPromise; } catch (e) {} }
       return;
     }
-    try {
-      await navigator.share(data);
-    } catch (e) {
-      if (e.name !== 'AbortError') alert('Napaka: ' + e.message);
-    }
+    try { await navigator.share(data); }
+    catch (e) { if (e.name !== 'AbortError') alert('Napaka: ' + e.message); }
+    if (copyPromise) { try { await copyPromise; } catch (e) {} }
   }
 }
 </script>
