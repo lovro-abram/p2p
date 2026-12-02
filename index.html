@@ -5,7 +5,7 @@
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Instagram prenos</title>
 <script src="https://unpkg.com/peerjs@1.5.4/dist/peerjs.min.js"></script>
-<script src="https://cdn.jsdelivr.net/npm/qrcode@1.5.4/build/qrcode.min.js"></script>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/qrcodejs/1.0.0/qrcode.min.js"></script>
 </head>
 <body>
 
@@ -23,7 +23,7 @@
   <p>Status: <span id="hostStatus"></span></p>
   <div id="qrWrap" hidden>
     <p>Skeniraj QR s telefonom (aplikacija kamere):</p>
-    <canvas id="qr"></canvas>
+    <div id="qr"></div>
     <p>ali odpri na telefonu: <a id="link" target="_blank"></a></p>
   </div>
 </div>
@@ -47,7 +47,7 @@ const captionEl = document.getElementById('caption');
 const sendBtn = document.getElementById('send');
 const resetBtn = document.getElementById('reset');
 const qrWrap = document.getElementById('qrWrap');
-const qrCanvas = document.getElementById('qr');
+const qrEl = document.getElementById('qr');
 const linkEl = document.getElementById('link');
 const resultEl = document.getElementById('result');
 
@@ -103,9 +103,7 @@ async function onSend() {
       linkEl.href = url;
       linkEl.textContent = url;
       qrWrap.hidden = false;
-      QRCode.toCanvas(qrCanvas, url, { width: 300 }, err => {
-        if (err) hostStatusEl.textContent = 'QR napaka: ' + err.message;
-      });
+      drawQR(url);
       hostStatusEl.textContent = 'čakam, da telefon skenira QR ...';
       resetBtn.hidden = false;
     });
@@ -125,6 +123,20 @@ async function onSend() {
     hostStatusEl.textContent = 'napaka: ' + e.message;
     sendBtn.disabled = false;
   }
+}
+
+function drawQR(url) {
+  if (typeof QRCode === 'undefined') {
+    setTimeout(() => drawQR(url), 50);
+    return;
+  }
+  qrEl.innerHTML = '';
+  new QRCode(qrEl, {
+    text: url,
+    width: 300,
+    height: 300,
+    correctLevel: QRCode.CorrectLevel.M
+  });
 }
 
 async function sendPayload(conn) {
