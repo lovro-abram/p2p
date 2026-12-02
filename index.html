@@ -1,1 +1,294 @@
+<!DOCTYPE html>
+<html lang="sl">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Instagram prenos</title>
+<script src="https://unpkg.com/peerjs@1.5.4/dist/peerjs.min.js"></script>
+</head>
+<body>
 
+<h1>Instagram prenos</h1>
+
+<p>
+  <button id="modeHost">Način: Računalnik</button>
+  <button id="modeClient">Način: Telefon</button>
+</p>
+
+<div id="hostPanel">
+  <fieldset>
+    <legend>Računalnik (pošiljatelj)</legend>
+    <p>
+      <label>ID sobe: <input id="hostId" size="20"></label>
+      <button id="hostConnect">Vzpostavi povezavo</button>
+      <button id="hostDisconnect" disabled>Prekini</button>
+    </p>
+    <p>Status: <span id="hostStatus">ni povezano</span></p>
+    <p><label>Slike: <input type="file" id="hostFiles" accept="image/*" multiple></label></p>
+    <p>
+      <label>Besedilo (caption):<br>
+      <textarea id="hostCaption" rows="6" cols="60"></textarea></label>
+    </p>
+    <p><button id="hostSend" disabled>Pošlji na telefon</button></p>
+    <p id="hostSendStatus"></p>
+  </fieldset>
+</div>
+
+<div id="clientPanel" hidden>
+  <fieldset>
+    <legend>Telefon (prejemnik)</legend>
+    <p>
+      <label>ID sobe: <input id="clientId" size="20" placeholder="vpiši ID z računalnika"></label>
+      <button id="clientConnect">Poveži se</button>
+      <button id="clientDisconnect" disabled>Prekini</button>
+    </p>
+    <p>Status: <span id="clientStatus">ni povezano</span></p>
+    <div id="clientResult"></div>
+  </fieldset>
+</div>
+
+<script>
+'use strict';
+
+const CHUNK = 12000; // znakov base64 na en paket
+
+/* ---------- preklop načina ---------- */
+const hostPanel = document.getElementById('hostPanel');
+const clientPanel = document.getElementById('clientPanel');
+document.getElementById('modeHost').onclick = () => { hostPanel.hidden = false; clientPanel.hidden = true; };
+document.getElementById('modeClient').onclick = () => { hostPanel.hidden = true; clientPanel.hidden = false; };
+
+/* ---------- RAČUNALNIK ---------- */
+let hostPeer = null, hostConn = null;
+const hostIdEl = document.getElementById('hostId');
+const hostStatusEl = document.getElementById('hostStatus');
+const hostFilesEl = document.getElementById('hostFiles');
+const hostCaptionEl = document.getElementById('hostCaption');
+const hostSendEl = document.getElementById('hostSend');
+const hostSendStatusEl = document.getElementById('hostSendStatus');
+const hostDisconnectBtn = document.getElementById('hostDisconnect');
+
+// naključen privzet ID, da se izogneš trkom
+hostIdEl.value = 'ig-' + Math.random().toString(36).slice(2, 8);
+
+document.getElementById('hostConnect').onclick = () => {
+  const id = hostIdEl.value.trim();
+  if (!id) { hostStatusEl.textContent = 'Vpiši ID.'; return; }
+  if (hostPeer) { hostPeer.destroy(); hostPeer = null; }
+  hostStatusEl.textContent = 'povezujem ...';
+
+  hostPeer = new Peer(id);
+
+  hostPeer.on('open', (peerId) => {
+    hostStatusEl.textContent = 'pripravljen, ID: ' + peerId + ' — čakam na telefon';
+    hostDisconnectBtn.disabled = false;
+  });
+  hostPeer.on('connection', (conn) => {
+    if (hostConn && hostConn.open) { conn.close(); return; }
+    hostConn = conn;
+    conn.on('open', () => { hostStatusEl.textContent = 'telefon povezan'; hostSendEl.disabled = false; });
+    conn.on('close', () => { hostStatusEl.textContent = 'telefon odklopljen'; hostSendEl.disabled = true; });
+    conn.on('error', (e) => { hostStatusEl.textContent = 'napaka: ' + e; });
+  });
+  hostPeer.on('error', (e) => {
+    if (e.type === 'unavailable-id') hostStatusEl.textContent = 'ID "' + id + '" je že zaseden. Izberi drugega.';
+    else hostStatusEl.textContent = 'napaka: ' + e.type + ' ' + (e.message || '');
+  });
+};
+
+hostDisconnectBtn.onclick = () => {
+  if (hostConn) { try { hostConn.close(); } catch (e) {} hostConn = null; }
+  if (hostPeer) { hostPeer.destroy(); hostPeer = null; }
+  hostSendEl.disabled = true;
+  hostDisconnectBtn.disabled = true;
+  hostStatusEl.textContent = 'ni povezano';
+};
+
+function fileToBase64(file) {
+  return new Promise((resolve, reject) => {
+    const r = new FileReader();
+    r.onload = () => {
+      const s = String(r.result);
+      resolve(s.slice(s.indexOf(',') + 1));
+    };
+    r.onerror = () => reject(r.error);
+    r.readAsDataURL(file);
+  });
+}
+
+hostSendEl.onclick = async () => {
+  if (!hostConn || !hostConn.open) { hostSendStatusEl.textContent = 'Ni povezave.'; return; }
+  const files = Array.from(hostFilesEl.files || []);
+  if (!files.length) { hostSendStatusEl.textContent = 'Izberi vsaj eno sliko.'; return; }
+
+  hostSendEl.disabled = true;
+  hostSendStatusEl.textContent = 'pripravljam ...';
+
+  try {
+    const metas = [], b64s = [];
+    for (const f of files) {
+      b64s.push(await fileToBase64(f));
+      metas.push({ name: f.name, mime: f.type || 'application/octet-stream' });
+    }
+
+    hostConn.send({ type: 'start', caption: hostCaptionEl.value, files: metas });
+
+    let n = 0;
+    for (let i = 0; i < b64s.length; i++) {
+      const b = b64s[i];
+      for (let j = 0; j * CHUNK < b.length; j++) {
+        hostConn.send({ type: 'chunk', i, j, data: b.slice(j * CHUNK, (j + 1) * CHUNK) });
+        if (++n % 20 === 0) {
+          hostSendStatusEl.textContent = 'pošiljam ... ' + n + ' paketov';
+          await new Promise(r => setTimeout(r, 0));
+        }
+      }
+    }
+    hostConn.send({ type: 'done' });
+    hostSendStatusEl.textContent = 'poslano: ' + b64s.length + ' slik (' + n + ' paketov).';
+  } catch (e) {
+    hostSendStatusEl.textContent = 'napaka: ' + e.message;
+  } finally {
+    hostSendEl.disabled = false;
+  }
+};
+
+/* ---------- TELEFON ---------- */
+let clientPeer = null, clientConn = null;
+let incoming = null, receivedFiles = [];
+
+const clientIdEl = document.getElementById('clientId');
+const clientStatusEl = document.getElementById('clientStatus');
+const clientResultEl = document.getElementById('clientResult');
+const clientDisconnectBtn = document.getElementById('clientDisconnect');
+
+document.getElementById('clientConnect').onclick = () => {
+  const id = clientIdEl.value.trim();
+  if (!id) { clientStatusEl.textContent = 'Vpiši ID.'; return; }
+  if (clientPeer) { clientPeer.destroy(); clientPeer = null; }
+  clientStatusEl.textContent = 'povezujem ...';
+
+  clientPeer = new Peer();
+
+  clientPeer.on('open', () => {
+    clientStatusEl.textContent = 'kličem računalnik ...';
+    clientConn = clientPeer.connect(id, { reliable: true });
+    clientConn.on('open', () => {
+      clientStatusEl.textContent = 'povezano z računalnikom';
+      clientDisconnectBtn.disabled = false;
+    });
+    clientConn.on('data', onClientData);
+    clientConn.on('close', () => {
+      clientStatusEl.textContent = 'povezava zaprta';
+      clientDisconnectBtn.disabled = true;
+    });
+    clientConn.on('error', (e) => { clientStatusEl.textContent = 'napaka: ' + e; });
+  });
+  clientPeer.on('error', (e) => {
+    clientStatusEl.textContent = 'napaka: ' + e.type + ' ' + (e.message || '');
+  });
+};
+
+clientDisconnectBtn.onclick = () => {
+  if (clientConn) { try { clientConn.close(); } catch (e) {} clientConn = null; }
+  if (clientPeer) { clientPeer.destroy(); clientPeer = null; }
+  clientDisconnectBtn.disabled = true;
+  clientStatusEl.textContent = 'ni povezano';
+};
+
+function onClientData(msg) {
+  if (!msg || typeof msg !== 'object') return;
+  if (msg.type === 'start') {
+    incoming = { caption: msg.caption || '', metas: msg.files || [], chunks: [] };
+    receivedFiles = [];
+    clientResultEl.innerHTML = '';
+    clientStatusEl.textContent = 'prejemam ...';
+  } else if (msg.type === 'chunk' && incoming) {
+    if (!incoming.chunks[msg.i]) incoming.chunks[msg.i] = [];
+    incoming.chunks[msg.i][msg.j] = msg.data;
+  } else if (msg.type === 'done' && incoming) {
+    assembleIncoming();
+  }
+}
+
+function b64ToFile(b64, meta) {
+  const bin = atob(b64);
+  const bytes = new Uint8Array(bin.length);
+  for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+  const type = meta.mime || 'application/octet-stream';
+  const blob = new Blob([bytes], { type });
+  return new File([blob], meta.name || ('slika-' + Date.now()), { type });
+}
+
+function assembleIncoming() {
+  try {
+    const files = incoming.metas.map((m, i) => b64ToFile((incoming.chunks[i] || []).join(''), m));
+    receivedFiles = files;
+    renderClientResult(incoming.caption, files);
+    clientStatusEl.textContent = 'prejeto: ' + files.length + ' slik.';
+  } catch (e) {
+    clientStatusEl.textContent = 'napaka pri sestavljanju: ' + e.message;
+  } finally {
+    incoming = null;
+  }
+}
+
+function renderClientResult(caption, files) {
+  clientResultEl.innerHTML = '';
+
+  const lbl = document.createElement('p');
+  lbl.textContent = 'Besedilo:';
+  clientResultEl.appendChild(lbl);
+
+  const ta = document.createElement('textarea');
+  ta.rows = 6; ta.cols = 50; ta.value = caption;
+  clientResultEl.appendChild(ta);
+
+  const copyBtn = document.createElement('button');
+  copyBtn.textContent = 'Kopiraj besedilo';
+  copyBtn.onclick = async () => {
+    try { await navigator.clipboard.writeText(caption); copyBtn.textContent = 'Kopirano!'; }
+    catch (e) { ta.select(); document.execCommand('copy'); copyBtn.textContent = 'Kopirano!'; }
+  };
+  clientResultEl.appendChild(copyBtn);
+  clientResultEl.appendChild(document.createElement('br'));
+
+  files.forEach((file, idx) => {
+    const img = document.createElement('img');
+    img.src = URL.createObjectURL(file);
+    img.width = 200;
+    clientResultEl.appendChild(img);
+    clientResultEl.appendChild(document.createElement('br'));
+
+    const btn = document.createElement('button');
+    btn.textContent = 'Deli sliko ' + (idx + 1);
+    btn.onclick = () => shareFiles([file], caption);
+    clientResultEl.appendChild(btn);
+    clientResultEl.appendChild(document.createElement('br'));
+  });
+
+  if (files.length > 1) {
+    const all = document.createElement('button');
+    all.textContent = 'Deli vse slike';
+    all.onclick = () => shareFiles(files, caption);
+    clientResultEl.appendChild(all);
+  }
+}
+
+async function shareFiles(files, caption) {
+  if (!navigator.share) { alert('Brskalnik ne podpira Web Share API.'); return; }
+  let data = { files };
+  if (caption) data.text = caption;
+  if (navigator.canShare && !navigator.canShare(data)) {
+    data = { files }; // nekateri cilji zavrnejo kombinacijo datotek + besedila
+    if (navigator.canShare && !navigator.canShare(data)) {
+      alert('Brskalnik ne more deliti teh datotek.');
+      return;
+    }
+  }
+  try { await navigator.share(data); }
+  catch (e) { if (e.name !== 'AbortError') alert('Napaka: ' + e.message); }
+}
+</script>
+</body>
+</html>
